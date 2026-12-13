@@ -244,14 +244,40 @@ The quoted block is rebuilt from the parsed plain-text body, so an HTML-heavy
 original arrives without its formatting. Nothing is silently truncated: the
 composed body, note included, is bounded at 1 MiB, and a forward that exceeds it
 is rejected rather than trimmed. When the recipient needs the message exactly as
-it was sent, save the parts with `download_attachment` and compose the message
-yourself with `send_email`.
+it was received, use
+[original mode](#forward-a-message-unchanged-to-an-intake-address).
 
 Forwarding requires SMTP, so it fails its capability check for an
 [IMAP-only account](#imap-only-accounts). If the source message cannot be read,
 including when a sender allowlist hides it, the call fails before any SMTP
 session is opened, so a forward is never sent without the attachments it was
 supposed to carry.
+
+## Forward a message unchanged to an intake address
+
+Document-intake and scanning addresses typically render the received mail into
+a PDF and pick up its top-level attachments. A quoted forward would put a
+`Forwarded message` block (and any note) at the top of that rendering. Use
+`mode="original"` instead:
+
+```python
+await forward_email(
+    account_name="work",
+    email_id="123",
+    recipients=["intake@example.com"],
+    mode="original",
+)
+```
+
+The recipient receives the original's own plain-text and HTML body, the inline
+images that body references, and every attachment at the top level, including
+the attachments of an attached email. Nothing is written above the body, so the
+call rejects a `body` note and `include_attachments=False`. Encrypted messages
+and messages with neither body text nor attachments are refused. The body is
+never rewritten, so a source whose body is mislabeled 8-bit text or has lines
+over 998 octets fails with `smtp-mime-transport-invalid` or
+`smtp-binarymime-unsupported`; forward such a message with the default quoted
+mode instead. See [`forward_email`](tools.md#original-mode) for the exact rules.
 
 ## Read a long message in chunks
 

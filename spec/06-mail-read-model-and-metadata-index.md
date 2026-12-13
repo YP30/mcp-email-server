@@ -323,6 +323,9 @@ traversal: exclude encapsulated `message/*` parts and do not enter multipart
 attachments.
 Keep body selection and the attachment namespace unchanged. Do not extract
 calendar observations for metadata, indexing, attachment retrieval, or forwarding.
+An original-mode forward (spec 07) reuses the same attachment-root classification
+to decide which parts it lifts, with the encapsulated-message exception spec 07
+owns.
 
 Prefer inline events to attachment copies. Preserve source order within each
 priority and keep the first event per `(UID, RECURRENCE-ID)` when UID is present,

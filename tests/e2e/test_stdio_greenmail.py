@@ -894,6 +894,170 @@ async def test_read_html_and_save_formatted_reply_draft_over_stdio(tmp_path: Pat
     assert payload.splitlines() == [f"<p>Reply</p><blockquote>{html}</blockquote>".encode()]
 
 
+def _wait_for_raw_message(credentials: tuple[str, str], mailbox: str, subject: str, timeout: float = 5) -> bytes:
+    """Return the exact bytes the server stores for the newest message with ``subject``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _imap_session(credentials) as client:
+            status, _ = client.select(mailbox, readonly=True)
+            assert status == "OK"
+            status, data = client.uid("search", None, "ALL")
+            assert status == "OK"
+            for uid in reversed((data[0] or b"").split()):
+                status, fetched = client.uid("fetch", uid, "(BODY.PEEK[])")
+                assert status == "OK"
+                response = next((item for item in fetched if isinstance(item, tuple)), None)
+                assert response is not None
+                raw_message = response[1]
+                if str(BytesParser(policy=policy.default).parsebytes(raw_message).get("Subject", "")) == subject:
+                    return raw_message
+        time.sleep(0.1)
+    pytest.fail(f"Message {subject!r} did not arrive in {mailbox!r}")
+
+
+def _encoded_leaf_payloads(raw_message: bytes) -> dict[str, bytes]:
+    """Map each leaf's content type (and filename) to its payload exactly as encoded on the wire."""
+    parsed = BytesParser(policy=policy.compat32).parsebytes(raw_message)
+    leaves: dict[str, bytes] = {}
+    for part in parsed.walk():
+        if part.is_multipart():
+            continue
+        payload = part._payload
+        assert isinstance(payload, str)
+        key = f"{part.get_content_type()}:{part.get_filename() or part.get('Content-ID', '')}"
+        assert key not in leaves
+        leaves[key] = payload.encode("ascii", "surrogateescape")
+    return leaves
+
+
+@pytest.mark.asyncio
+async def test_original_mode_forward_carries_body_and_attachments_byte_for_byte(tmp_path: Path) -> None:
+    """mode='original' delivers the source body leaves and attachments with identical encoded bytes."""
+    _wait_until_ready()
+    _ensure_empty_mailboxes(ALICE, ["INBOX", "Sent"])
+    _ensure_empty_mailboxes(BOB, ["INBOX"])
+    subject = f"mcp-e2e-original-forward-{uuid.uuid4().hex}"
+    boundary_mixed, boundary_alt, boundary_rel = b"e2e-mixed", b"e2e-alt", b"e2e-rel"
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\nsynthetic-logo")
+    pdf = base64.b64encode(b"%PDF-1.4\nsynthetic report\n%%EOF\n")
+    source = b"\r\n".join([
+        b"Received: from mx.example.test by mail.example.test; Fri, 8 May 2026 19:17:09 +0200",
+        b"DKIM-Signature: v=1; a=rsa-sha256; d=example.test; s=sel; b=c2lnbmF0dXJl",
+        b"X-Spam-Status: No",
+        f"From: {BOB[0]}".encode(),
+        f"To: {ALICE[0]}".encode(),
+        f"Subject: {subject}".encode(),
+        b"Date: Fri, 8 May 2026 19:17:09 +0200",
+        b"Message-ID: <original-forward-source@example.test>",
+        b"MIME-Version: 1.0",
+        b'Content-Type: multipart/mixed; boundary="' + boundary_mixed + b'"',
+        b"",
+        b"--" + boundary_mixed,
+        b'Content-Type: multipart/alternative; boundary="' + boundary_alt + b'"',
+        b"",
+        b"--" + boundary_alt,
+        b"Content-Type: text/plain; charset=windows-1252",
+        b"Content-Transfer-Encoding: quoted-printable",
+        b"",
+        b"Caf=E9 report",
+        b"From the synthetic desk",
+        b"--" + boundary_alt,
+        b'Content-Type: multipart/related; boundary="' + boundary_rel + b'"; type="text/html"',
+        b"",
+        b"--" + boundary_rel,
+        b"Content-Type: text/html; charset=windows-1252",
+        b"Content-Transfer-Encoding: quoted-printable",
+        b"",
+        b'<p>Caf=E9 report</p><img src=3D"cid:logo@example.test">',
+        b"--" + boundary_rel,
+        b"Content-Type: image/png",
+        b"Content-Transfer-Encoding: base64",
+        b"Content-ID: <logo@example.test>",
+        b"",
+        png,
+        b"--" + boundary_rel,
+        b"Content-Type: image/gif",
+        b"Content-Transfer-Encoding: base64",
+        b"Content-ID: <unreferenced@example.test>",
+        b"Content-Disposition: inline",
+        b"",
+        b"R0lGODlhAQABAAAAACw=",
+        b"--" + boundary_rel + b"--",
+        b"--" + boundary_alt + b"--",
+        b"--" + boundary_mixed,
+        b'Content-Type: application/pdf; name="report.pdf"',
+        b"Content-Transfer-Encoding: base64",
+        b'Content-Disposition: attachment; filename="report.pdf"',
+        b"",
+        pdf,
+        b"--" + boundary_mixed + b"--",
+        b"",
+    ])
+    with _imap_session(ALICE) as client:
+        status, _ = client.append("INBOX", None, None, source)
+        assert status == "OK"
+    original = _wait_for_message(ALICE, "INBOX", subject)
+    stored_source = _wait_for_raw_message(ALICE, "INBOX", subject)
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+    config_path.chmod(0o600)
+    server_env = {key: value for key, value in os.environ.items() if not key.startswith("MCP_EMAIL_SERVER_")}
+    server_env["MCP_EMAIL_SERVER_CONFIG_PATH"] = str(config_path)
+    server = StdioServerParameters(
+        command=str(Path(sys.executable).with_name("mcp-email-server")), args=["stdio"], env=server_env, cwd=Path.cwd()
+    )
+    async with stdio_client(server) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream, read_timeout_seconds=timedelta(seconds=15)) as session:
+            await session.initialize()
+            rejected = await session.call_tool(
+                "forward_email",
+                arguments={
+                    "account_name": "alice",
+                    "email_id": original.uid,
+                    "recipients": [BOB[0]],
+                    "body": "a note",
+                    "mode": "original",
+                },
+            )
+            assert rejected.isError is True
+            assert "adds no note" in _text_content(rejected)
+            forwarded_result = await _call_tool(
+                session,
+                "forward_email",
+                {"account_name": "alice", "email_id": original.uid, "recipients": [BOB[0]], "mode": "original"},
+            )
+            assert forwarded_result["result"].startswith(f"Email forwarded successfully to {BOB[0]}")
+
+    forwarded_subject = f"Fwd: {subject}"
+    expected = _encoded_leaf_payloads(stored_source)
+    # The unreferenced inline image never renders, so it is the one leaf not carried.
+    del expected["image/gif:<unreferenced@example.test>"]
+    for mailbox_owner, mailbox in ((BOB, "INBOX"), (ALICE, "Sent")):
+        delivered = _wait_for_raw_message(mailbox_owner, mailbox, forwarded_subject)
+        assert _encoded_leaf_payloads(delivered) == expected
+        header_block = delivered.split(b"\r\n\r\n", 1)[0]
+        # GreenMail adds its own trace headers on delivery; check for the source's.
+        for leaked in (
+            b"mx.example.test",
+            b"DKIM-Signature:",
+            b"X-Spam-Status:",
+            b"original-forward-source@example.test",
+        ):
+            assert leaked not in delivered
+        assert b"Forwarded message" not in delivered
+        assert b">From " not in delivered
+        assert b"multipart/mixed" in header_block
+        parsed = BytesParser(policy=policy.default).parsebytes(delivered)
+        assert [part.get_content_type() for part in parsed.iter_parts()] == [
+            "multipart/alternative",
+            "application/pdf",
+        ]
+        [attachment] = list(parsed.iter_attachments())
+        assert attachment.get_filename() == "report.pdf"
+        assert attachment.get_payload(decode=True) == b"%PDF-1.4\nsynthetic report\n%%EOF\n"
+
+
 @pytest.mark.asyncio
 async def test_content_headers_and_calendar_over_stdio_against_greenmail(tmp_path: Path) -> None:
     _wait_until_ready()

@@ -1676,3 +1676,217 @@ async def test_move_partial_progress_invalidates_both_mailboxes() -> None:
     assert [outcome.status for outcome in result.batch.outcomes] == ["succeeded", "unknown", "failed"]
     assert result.batch.reconciliation_needed
     projection.invalidate.assert_awaited_once_with(("INBOX", "Archive"))
+
+
+def _original_source(**changes: object) -> ForwardSource:
+    return _forward_source(body_text="", body_parts=(_part(64),), parts=(_part(128),), **changes)
+
+
+def _original_command(**changes: object) -> ForwardCommand:
+    return _forward_command(mode="original", **changes)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"body": "a note"}, "adds no note; body must be empty"),
+        ({"html": True}, "carries the source body as received; html is not supported"),
+        ({"attachments": ("extra.pdf",)}, "does not accept caller attachments"),
+        ({"include_attachments": False}, "include_attachments must be true"),
+        ({"subject": "Report"}, "forward subject is derived"),
+    ],
+)
+def test_original_forward_command_rejects_added_or_partial_content(changes: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _original_command(**changes).validate()
+
+
+def test_forward_command_rejects_an_unknown_mode() -> None:
+    with pytest.raises(ValueError, match="forward mode must be 'quoted' or 'original'"):
+        _forward_command(mode="inline").validate()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_rejection_happens_before_provider_access() -> None:
+    provider = _forward_provider(source=_original_source())
+    services, _, factory, _ = _services(provider=provider)
+
+    with pytest.raises(ValueError, match="adds no note"):
+        await services.forward.execute(_original_command(body="note"))
+
+    factory.open.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_composes_no_text_and_carries_provider_evidence() -> None:
+    source = _original_source()
+    provider = _forward_provider(source=source)
+    services, _, factory, projection = _services(provider=provider)
+
+    result = await services.forward.execute(_original_command())
+
+    assert result.recipients("succeeded") == ["recipient@example.test"]
+    assert provider.fetch_forward_source.await_args.args[0].mode == "original"
+    forwarded = provider.forward.await_args.args[0]
+    assert forwarded.mode == "original"
+    assert forwarded.subject == "Fwd: Quarterly report"
+    assert forwarded.body == ""
+    assert provider.forward.await_args.args[1] is source
+    # Same three independently authorized effects as a quoted forward.
+    assert [call.kwargs["purpose"] for call in factory.open.call_args_list] == ["incoming", "outgoing", "sent-copy"]
+    projection.invalidate.assert_awaited_once_with(("Sent",))
+
+
+@pytest.mark.asyncio
+async def test_original_forward_with_nothing_to_carry_is_refused_before_delivery() -> None:
+    provider = _forward_provider(source=_forward_source(body_text="", body_parts=(), parts=()))
+    services, _, factory, _ = _services(provider=provider)
+
+    with pytest.raises(ValueError, match="no body text or attachments to forward"):
+        await services.forward.execute(_original_command())
+
+    provider.forward.assert_not_awaited()
+    assert factory.open.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_parts", "parts", "message"),
+    [
+        ((_part(APPLICATION_LIMITS.attachment_bytes + 1),), (), "a forwarded part exceeds"),
+        (
+            (_part(APPLICATION_LIMITS.attachment_bytes),),
+            (_part(APPLICATION_LIMITS.attachment_bytes), _part(1)),
+            "bytes in total",
+        ),
+        ((_part(-1),), (), "non-negative integer"),
+        ((_part(1),), tuple(_part(1) for _ in range(APPLICATION_LIMITS.attachments + 1)), "use mode='quoted'"),
+    ],
+)
+async def test_original_forward_bounds_the_carried_body_with_the_attachments(
+    body_parts: tuple[ForwardSourcePart, ...],
+    parts: tuple[ForwardSourcePart, ...],
+    message: str,
+) -> None:
+    """The carried body is bounded, never truncated: oversize rejects the whole forward."""
+    provider = _forward_provider(source=_forward_source(body_text="", body_parts=body_parts, parts=parts))
+    services, _, _, _ = _services(provider=provider)
+
+    with pytest.raises(ValueError, match=message):
+        await services.forward.execute(_original_command())
+
+    provider.forward.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_body_does_not_count_toward_the_part_limit() -> None:
+    parts = tuple(_part(1) for _ in range(APPLICATION_LIMITS.attachments))
+    provider = _forward_provider(source=_forward_source(body_text="", body_parts=(_part(1), _part(1)), parts=parts))
+    services, _, _, _ = _services(provider=provider)
+
+    await services.forward.execute(_original_command())
+
+    provider.forward.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_quoted_forward_refuses_body_tree_evidence() -> None:
+    provider = _forward_provider(source=_forward_source(body_parts=(_part(1),)))
+    services, _, _, _ = _services(provider=provider)
+
+    with pytest.raises(MutationProviderError, match="forwarded body evidence is invalid"):
+        await services.forward.execute(_forward_command())
+
+    provider.forward.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_send_incapable_account_performs_no_provider_access() -> None:
+    provider = _forward_provider(source=_original_source())
+    services, _, factory, _ = _services(account=_account(can_send=False), provider=provider)
+
+    with pytest.raises(MutationProviderError, match="SMTP is not configured"):
+        await services.forward.execute(_original_command())
+
+    factory.open.assert_not_called()
+    provider.fetch_forward_source.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_recipient_policy_denial_fails_before_provider_access() -> None:
+    provider = _forward_provider(source=_original_source())
+    services, _, factory, _ = _services(
+        account=_account(allowed_recipients=("allowed@example.test",)),
+        provider=provider,
+    )
+
+    with pytest.raises(RecipientPolicyDeniedError):
+        await services.forward.execute(_original_command(recipients=("blocked@example.test",)))
+
+    factory.open.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_rechecks_recipient_policy_before_delivery() -> None:
+    provider = _forward_provider(source=_original_source())
+    services, _, factory, _ = _services(provider=provider)
+    factory.open.side_effect = [
+        factory.open.return_value,
+        MutationProviderAccess(_account(allowed_recipients=("other@example.test",)), provider),
+    ]
+
+    with pytest.raises(RecipientPolicyDeniedError):
+        await services.forward.execute(_original_command())
+
+    provider.fetch_forward_source.assert_awaited_once()
+    provider.forward.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_sender_policy_tightened_after_read_aborts_before_delivery() -> None:
+    provider = _forward_provider(source=_original_source(sender="author@example.test"))
+    services, _, factory, _ = _services(provider=provider)
+    factory.open.side_effect = [
+        factory.open.return_value,
+        MutationProviderAccess(_account(allowed_senders=("other@example.test",), can_send=False), provider),
+    ]
+
+    with pytest.raises(ValueError, match=r"^Failed to fetch email with UID 42$"):
+        await services.forward.execute(_original_command())
+
+    provider.forward.assert_not_awaited()
+    provider.save_sent_copy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_send_permission_revoked_before_delivery() -> None:
+    provider = _forward_provider(source=_original_source())
+    services, _, factory, _ = _services(provider=provider)
+    factory.open.side_effect = [
+        factory.open.return_value,
+        MutationProviderAccess(_account(allowed_mutations=("organize",)), provider),
+    ]
+
+    with pytest.raises(PermissionError):
+        await services.forward.execute(_original_command())
+
+    provider.forward.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_forward_delivery_timeout_is_unknown_and_never_replayed(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mutations_module,
+        "APPLICATION_LIMITS",
+        replace(APPLICATION_LIMITS, provider_timeout_seconds=0.001),
+    )
+    provider = _forward_provider(source=_original_source())
+    provider.forward = AsyncMock(side_effect=_hang_provider)
+    services, _, _, _ = _services(provider=provider)
+
+    result = await services.forward.execute(_original_command())
+
+    assert result.recipients("unknown") == ["recipient@example.test"]
+    assert result.reconciliation_needed is True
+    provider.forward.assert_awaited_once()
+    provider.save_sent_copy.assert_not_awaited()

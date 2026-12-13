@@ -657,9 +657,11 @@ draft.
 ### `forward_email`
 
 Forwards an existing message to new recipients through the selected account's
-SMTP server. The server reads the source message over IMAP, composes a new
-message below an optional note from the caller, and re-attaches the original's
-attachments.
+SMTP server. The server reads the source message over IMAP and, in the default
+`quoted` mode, composes a new message below an optional note from the caller and
+re-attaches the original's attachments. In `original` mode it carries the
+source's own body and attachments unchanged instead; see
+[Original mode](#original-mode).
 
 | Parameter             | Default  | Description                                   |
 | --------------------- | -------- | --------------------------------------------- |
@@ -667,17 +669,18 @@ attachments.
 | `email_id`            | Required | UID of the source message to forward.         |
 | `recipients`          | Required | Addresses that receive the forwarded message. |
 | `source_mailbox`      | `INBOX`  | Mailbox that contains the source message.     |
-| `body`                | `""`     | Note placed above the forwarded content.      |
+| `body`                | `""`     | Quoted mode: note above the forwarded block.  |
 | `cc`                  | None     | Additional CC recipients of the forward.      |
 | `bcc`                 | None     | Additional BCC recipients of the forward.     |
 | `include_attachments` | `true`   | Re-attach the source message's attachments.   |
+| `mode`                | `quoted` | `quoted` or `original`; see below.            |
 
 The subject is derived from the source message as `Fwd: <original subject>`. A
 source subject that already begins with `Fwd:` in any letter case is not
 prefixed a second time.
 
-The forwarded content is appended below the caller's note as a plain-text
-`Forwarded message` block reporting the original's From, Recipients, Date, and
+In quoted mode, the forwarded content is appended below the caller's note as a
+plain-text `Forwarded message` block reporting the original's From, Recipients, Date, and
 Subject. That block reports `Recipients:` rather than `To:` because the parsed
 recipient list folds in Cc entries.
 
@@ -685,21 +688,20 @@ The block is re-composed from the parsed plain-text body, so the original's HTML
 formatting is not preserved in the quoted text. The forwarded content is never
 silently truncated: the composed body, including any note you supply, is bounded
 at 1 MiB and an oversized forward is rejected outright. Forward a message when
-the recipient needs its attachments and substance; when byte-exact rendering
-matters, save the parts with `download_attachment` and compose the message
-explicitly with `send_email`.
+the recipient needs its attachments and substance; when the recipient must see
+the message exactly as it was received, use `mode="original"`.
 
 Attachments carried into the forward keep the source part's MIME main type,
-subtype, and parameters instead of being coerced into `application/*`. Set
-`include_attachments=false` to forward only the text.
+subtype, and parameters instead of being coerced into `application/*`. In quoted
+mode, set `include_attachments=false` to forward only the text.
 
 Re-attached parts are bounded by the shared application limits: at most 20
 retained parts, 25 MiB per part, and 50 MiB in total. Each size is the
 conservative maximum of the part serialized under the SMTP and SMTPUTF8 wire
 policies, including CRLF expansion. A source with more retained parts than the
 limit is rejected after the read; forward its text with
-`include_attachments=false` instead. Only parts the server classifies as
-attachments are re-attached — an inline part with no filename and no attachment
+`include_attachments=false` (quoted mode) instead. In quoted mode, only parts the
+server classifies as attachments are re-attached — an inline part with no filename and no attachment
 disposition (for example a `Content-ID` image referenced by an HTML body) is
 not carried, matching what the metadata and content tools report as
 attachments. The quoting block reports the source's own Date header and omits
@@ -741,8 +743,78 @@ policy also aborts delivery with the same not-found-shaped error. The recipient
 allowlist applies to the forward's To, CC, and BCC addresses exactly as it does
 for `send_email`.
 
-For a worked example, see
-[Forward a message with its attachments](guides.md#forward-a-message-with-its-attachments).
+#### Original mode
+
+`mode="original"` produces a faithful forward for recipients that render the
+received mail itself, such as a document-intake or scanning address that turns
+each message into a PDF. Nothing is added to the content: there is no note and no
+`Forwarded message` block. The new message is a `multipart/mixed` whose only new
+headers are From, To, Cc, Subject (`Fwd: <original subject>` under the same
+prefix rule), Date, Message-Id, the MIME headers, and the server's usual
+`User-Agent`/`X-Mailer` identification. None of the source's own header block
+(Received, DKIM-Signature, Return-Path, Authentication-Results, `X-*`, and so on)
+is copied; the carried body parts keep only their `Content-*` headers.
+Carried `Content-*` headers are written as received, folding included, so a long
+`boundary` or `Content-ID` is never re-encoded. The one exception is header text
+stored as raw 8-bit octets: it is re-encoded as `unknown-8bit` encoded-words, as
+quoted mode does for re-attached parts. That includes the UTF-8 header block of an
+attached `message/global` message.
+
+- **Body.** The source's `text/plain` and `text/html` parts are carried with
+  their exact encoded payload, charset, and transfer encoding, inside their
+  original `multipart/alternative` and `multipart/related` containers. A
+  container whose content is raw 8-bit is labeled `8bit` so the message stays
+  well formed; payloads are never decoded or re-encoded. Line breaks are written
+  as CRLF, as SMTP and IMAP require, so a bare CR or LF inside a `7bit` or `8bit`
+  part becomes CRLF; no other payload byte changes.
+- **Inline images.** An image an HTML part references by `cid:` stays inside its
+  `multipart/related` (even when it carries a filename). The match ignores
+  comments and whitespace around the image's `Content-ID`. An inline image that no
+  HTML part references never renders and is omitted unless the server
+  classifies it as an attachment (it has a filename or an attachment
+  disposition), in which case it is lifted like any other attachment.
+- **Attachments.** Every part the server classifies as an attachment — the same
+  classification `get_emails_content` and `download_attachment` use — is lifted
+  to the top level of the new message, after the body, with its original
+  encoded payload, MIME type, parameters, and filename. When the source's top
+  level is already `multipart/mixed`, its body parts become siblings of the
+  lifted attachments rather than being nested one level down.
+- **Attached emails.** A `message/rfc822` or `message/global` part stays in the
+  body with its own header block and text; its attachments are lifted to the top
+  level as well, because intake systems do not look inside an attached email. An
+  attached email with nothing left once its attachments are lifted is omitted.
+- **Signed and encrypted sources.** A `multipart/signed` source carries its
+  signed content and drops the signature part, which cannot survive
+  re-composition. The same applies to an attached email whose root is
+  `multipart/signed`; its header block, `MIME-Version` included, stays as
+  received. `multipart/encrypted` and opaque S/MIME sources, including attached
+  ones, are refused.
+- **Other parts.** Leaves that are neither body text, a referenced inline image,
+  nor an attachment (for example an unnamed `text/calendar` alternative) are
+  omitted, as they are in quoted mode. Machine-readable report blocks such as
+  the `message/delivery-status` and `text/rfc822-headers` parts of a bounce are
+  omitted too; the bounce's human-readable text is carried.
+
+`original` mode rejects a non-empty `body`, `include_attachments=false`, and a
+source with neither body text nor attachments, so an empty or partial forward
+is never sent. The carried body and the attachments share the per-part (25 MiB)
+and total (50 MiB) limits described above. Each carried part's size includes the
+MIME delimiter line written before it, so splitting a source into many small
+body parts does not escape the total. The 20-part limit counts attachments
+only. An oversized source is rejected, never truncated. Delivery, SMTP transport
+classification, the Sent copy, Message-Id reporting, and every permission and
+allowlist check behave exactly as for a quoted forward.
+
+Because the body is never rewritten, original mode can fail where quoted mode
+succeeds. Two common cases are body text with raw 8-bit bytes but no `8bit`
+transfer-encoding label, and HTML with lines longer than 998 octets. Both fail
+every target with the shared `smtp-mime-transport-invalid` or
+`smtp-binarymime-unsupported` diagnostic before `MAIL FROM`. Quoted mode
+re-composes the body, so `mode="quoted"` is the fallback for such a source.
+
+For worked examples, see
+[Forward a message with its attachments](guides.md#forward-a-message-with-its-attachments)
+and [Forward a message unchanged to an intake address](guides.md#forward-a-message-unchanged-to-an-intake-address).
 
 ## Mailbox and mutation tools
 

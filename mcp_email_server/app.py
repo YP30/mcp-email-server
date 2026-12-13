@@ -777,9 +777,14 @@ async def send_email(
         "Forward an existing message to new recipients using the specified account. The source message is read "
         "over IMAP first: if it cannot be read, the call fails before any SMTP session is opened, so a forward is "
         "never delivered without the content it was supposed to carry. The subject is derived from the source as "
-        "'Fwd: <original subject>' without stacking a second prefix, the caller's note is placed above a "
-        "plain-text forwarded block re-composed from the source's parsed text body, and the source's attachments "
-        "are re-attached with their original MIME types unless include_attachments is false. Partial or ambiguous "
+        "'Fwd: <original subject>' without stacking a second prefix. In the default mode='quoted', the caller's "
+        "note is placed above a plain-text forwarded block re-composed from the source's parsed text body, and the "
+        "source's attachments are re-attached with their original MIME types unless include_attachments is false. "
+        "mode='original' adds nothing: the source's own body (plain text, HTML, and the inline images its HTML "
+        "references) is carried byte for byte with its original encoding, and every attachment, including those "
+        "of attached emails, is lifted to the top level of the new message, as a document-intake address that "
+        "renders the received mail expects; it rejects a note, include_attachments=false, encrypted sources, and "
+        "sources with nothing to carry, and drops a multipart/signed signature. Partial or ambiguous "
         "SMTP delivery reports per-recipient succeeded/failed/unknown status and reports the independent "
         "Sent-copy outcome separately; ambiguous effects are not retried automatically. The response names the "
         "delivered message's RFC Message-Id once the provider accepts the message data, and reports no "
@@ -817,7 +822,7 @@ async def forward_email(
         Field(
             default="",
             max_length=APPLICATION_LIMITS.body_bytes,
-            description="An optional note placed above the forwarded content.",
+            description="An optional note placed above the forwarded content (quoted mode only).",
         ),
     ] = "",
     cc: Annotated[
@@ -830,9 +835,25 @@ async def forward_email(
     ] = None,
     include_attachments: Annotated[
         bool,
-        Field(default=True, description="Whether to re-attach the source message's attachments."),
+        Field(
+            default=True,
+            description=(
+                "Whether to re-attach the source message's attachments. Must stay true when mode is 'original'."
+            ),
+        ),
     ] = True,
     from_address: FromAddressInput = None,
+    mode: Annotated[
+        Literal["quoted", "original"],
+        Field(
+            default="quoted",
+            description=(
+                "'quoted' (default) composes a note plus a plain-text forwarded block and re-attaches attachments. "
+                "'original' carries the source body unchanged with all attachments at the top level and adds "
+                "nothing; body must be empty."
+            ),
+        ),
+    ] = "quoted",
 ) -> str:
     try:
         outcome = await forward_email_command(
@@ -847,6 +868,7 @@ async def forward_email(
                 source_email_id=email_id,
                 source_mailbox=source_mailbox,
                 include_attachments=include_attachments,
+                mode=mode,
             )
         )
     except SenderPolicyDeniedError as exc:

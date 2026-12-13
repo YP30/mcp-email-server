@@ -1082,6 +1082,65 @@ async def test_forward_tool_defaults_to_inbox_with_no_note_and_attachments_retai
 
 
 @pytest.mark.asyncio
+async def test_forward_tool_dispatches_original_mode() -> None:
+    command_handler = AsyncMock(
+        return_value=SendMutationOutcome(
+            (TargetMutationOutcome("intake@example.test", "succeeded"),),
+            SentCopyMutationOutcome("skipped"),
+        )
+    )
+    with patch("mcp_email_server.app.forward_email_command", command_handler):
+        result = await forward_email("test_account", "12345", ["intake@example.test"], mode="original")
+
+    assert result == "Email forwarded successfully to intake@example.test"
+    command = command_handler.await_args.args[0]
+    assert command.mode == "original"
+    assert command.body == ""
+    assert command.include_attachments is True
+
+
+@pytest.mark.asyncio
+async def test_forward_tool_defaults_to_quoted_mode_and_advertises_both_modes() -> None:
+    command_handler = AsyncMock(
+        return_value=SendMutationOutcome(
+            (TargetMutationOutcome("recipient@example.test", "succeeded"),),
+            SentCopyMutationOutcome("skipped"),
+        )
+    )
+    with patch("mcp_email_server.app.forward_email_command", command_handler):
+        await forward_email("test_account", "12345", ["recipient@example.test"])
+
+    assert command_handler.await_args.args[0].mode == "quoted"
+    tools = {tool.name: tool for tool in await app_module.mcp.list_tools()}
+    mode = tools["forward_email"].inputSchema["properties"]["mode"]
+    assert mode["enum"] == ["quoted", "original"]
+    assert mode["default"] == "quoted"
+    assert "mode" not in tools["forward_email"].inputSchema["required"]
+
+
+@pytest.mark.asyncio
+async def test_forward_tool_mode_is_dispatched_through_the_mcp_adapter() -> None:
+    command_handler = AsyncMock(
+        return_value=SendMutationOutcome(
+            (TargetMutationOutcome("intake@example.test", "succeeded"),),
+            SentCopyMutationOutcome("skipped"),
+        )
+    )
+    with patch("mcp_email_server.app.forward_email_command", command_handler):
+        await app_module.mcp.call_tool(
+            "forward_email",
+            {
+                "account_name": "test_account",
+                "email_id": "1",
+                "recipients": ["intake@example.test"],
+                "mode": "original",
+            },
+        )
+
+    assert command_handler.await_args.args[0].mode == "original"
+
+
+@pytest.mark.asyncio
 async def test_forward_tool_reports_partial_delivery_and_sent_copy_separately() -> None:
     command_handler = AsyncMock(
         return_value=SendMutationOutcome(

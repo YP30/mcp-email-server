@@ -236,6 +236,13 @@ mutation changes are required.
 optional `html_body` to each `EmailBodyResponse`. The existing plain-text `body`
 and tool annotations are unchanged. Spec 06 owns selection, omission, and bounds.
 
+`forward_email` accepts an optional `mode` enum, `quoted` (default) or
+`original`. Omitting it preserves every existing call's composition and result
+exactly; output schema, result literals, and annotations are unchanged. The
+description and the `body`/`include_attachments` descriptions name the
+original-mode restrictions. Spec 07 owns the original-mode composition,
+refusals, and bounds.
+
 ## Compatibility and Evolution
 
 A public catalog change requires:
@@ -314,3 +321,7 @@ plane.
     non-destructive, idempotent, open-world tool whose structured result reports
     the mailbox, a `created`/`already_exists`/`unknown` status, and
     `reconciliation_needed`, with no change to existing tool schemas.
+12. The catalog snapshot locks `forward_email`'s additive `mode` enum and default,
+    tool-level tests prove both values are dispatched to the application
+    command, and a GreenMail stdio test delivers an original-mode forward whose
+    body leaves and attachments are byte-identical to the stored source.
