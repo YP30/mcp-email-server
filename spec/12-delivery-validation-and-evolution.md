@@ -73,6 +73,25 @@ state through real SMTP/IMAP. Published behavior is documented in `docs/tools.md
 Existing application, artifact, MCP and native Windows suites remain the policy,
 size-limit, serialized-result and filesystem-security gates.
 
+### Original-mode forward gate
+
+Spec 07's original-mode forward composition and spec 10's additive `mode` enum
+are implemented in `emails/classic.py` (source classification and composition),
+`adapters/mutations.py` (size evidence and submission), and
+`application/mutations.py` (validation and bounds).
+`tests/test_forward_original_mode.py` covers carried body shapes, byte-identical
+encoded payloads and content headers (long boundaries and Content-IDs) across the
+SMTP, SMTPUTF8, and sent-copy wires, CRLF line endings, lifted and
+encoded-filename attachments, encapsulated and signed attached messages,
+CFWS-tolerant `cid:` matching, omitted report blocks, signed/encrypted/empty and
+malformed sources, and the shared SMTP transaction including its transport
+diagnostics. The adapter tests prove size evidence that covers top-level framing. Application, adapter, and tool tests
+prove validation, unchanged authority rechecks, bounds, and dispatch; the exact
+catalog snapshot locks the schema. `tests/e2e/test_stdio_greenmail.py` delivers
+an HTML, `cid:` image, and PDF source through GreenMail stdio and compares the
+delivered and sent-copy leaf payloads with the stored source. Published behavior
+is documented in `docs/tools.md`, `docs/guides.md`, and `docs/security.md`.
+
 ### Protocol command delivery gate
 
 The accepted executor contract is owned by specs 04, 07, and 10. Before release,

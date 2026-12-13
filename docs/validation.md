@@ -223,6 +223,7 @@ seeder and observer, so the system is not solely verifying itself.
 | Mailboxes     | the observer provisions `Sent`, `Drafts`, and `Archive`; MCP discovers and uses them                                 |
 | Index         | initial projection, qualified SQLite reuse, filter fallback, bounds, and restart reuse are verified                  |
 | Mutations     | explicit move, automatic archive selection, draft save, and delete are observed in IMAP                              |
+| Forward       | an original-mode forward delivers and stores body and attachment payloads byte-identical to the stored source        |
 
 `list_emails_metadata` currently fetches headers only and therefore returns an
 empty attachment list. Attachment names are verified through

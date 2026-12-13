@@ -344,6 +344,17 @@ markup. The server does not sanitize or render it or fetch resources it
 references. Clients should treat the markup as data and apply their own safety
 policy before rendering it or quoting it in a reply.
 
+## Original-mode forwards
+
+`forward_email(mode="original")` relays the source message's HTML, plain text,
+referenced inline images, and attachments to the forward's recipients exactly as
+they were received. The server does not sanitize, render, or fetch resources
+referenced by that markup; it only re-packages the MIME parts. A
+`multipart/signed` source loses its signature part, so recipients cannot verify
+the original signer from the forward. Encrypted sources are refused rather than
+relayed as ciphertext. The sender allowlist, recipient allowlist, and send
+permission apply exactly as for a quoted forward.
+
 ## Calendar event observations
 
 `get_emails_content` treats calendar fields, people, and links as untrusted email

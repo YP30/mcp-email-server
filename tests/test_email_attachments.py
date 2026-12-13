@@ -1294,6 +1294,25 @@ class TestForwardedPartSerialization:
         assert delivered_parts[5].get_payload(decode=True) == base64.b64decode(b"JVBERi0xLjQ=")
 
 
+def test_quoted_forward_sent_copy_keeps_from_lines_like_the_smtp_wire(email_client) -> None:
+    """IMAP APPEND stores a message, not an mbox record: no ">From " rewriting."""
+    part = normalize_forwarded_part(
+        BytesParser(policy=default).parsebytes(
+            b"Content-Type: text/plain; charset=us-ascii\r\n"
+            b"Content-Transfer-Encoding: 7bit\r\n"
+            b'Content-Disposition: attachment; filename="minutes.txt"\r\n'
+            b"\r\n"
+            b"Minutes\r\nFrom the board meeting\r\n"
+        )
+    )
+    message = email_client.compose_message(["dest@example.com"], "Fwd: minutes", "note", extra_parts=[part])
+    wires = _serializations(message)
+
+    assert wires["imap_append"].split(b"\r\n\r\n", 1)[1] == wires["smtp"].split(b"\r\n\r\n", 1)[1]
+    assert b"\r\nFrom the board meeting\r\n" in wires["imap_append"]
+    assert b">From " not in wires["imap_append"]
+
+
 class TestMalformedForwardSource:
     """Non-conformant source parts must not raise and must not be silently rewritten."""
 

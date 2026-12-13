@@ -7,6 +7,7 @@ import re
 import ssl
 import time
 import unicodedata
+import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -21,10 +22,10 @@ from email.mime.text import MIMEText
 from email.parser import BytesParser
 from email.policy import SMTP as SMTP_POLICY
 from email.policy import SMTPUTF8 as SMTPUTF8_POLICY
-from email.policy import Compat32, compat32, default
+from email.policy import Compat32, Policy, compat32, default
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 import aioimaplib
 import aiosmtplib
@@ -219,6 +220,36 @@ def _classify_smtp_data_transport(message: Message, message_bytes: bytes) -> Smt
     return "8bit" if body_has_high_bit else "7bit"
 
 
+class _VerbatimHeader(str):
+    """A carried source header value that serializes exactly as it was received.
+
+    An original-mode forward carries the source's MIME content headers as opaque
+    data. ``SMTP``/``SMTPUTF8`` serialization (``refold_source="long"``) would
+    otherwise regenerate any line over 78 characters through the structured
+    header factory, rewriting a long ``boundary`` into RFC 2231 continuations or a
+    long ``Content-ID`` into RFC 2047 encoded-words. ``EmailPolicy`` folds any
+    value with a ``name`` attribute through its ``fold`` method, and the IMAP
+    APPEND compat32 policy checks for this type, so every wire writes the
+    received line breaks and text unchanged, with the wire's own line separator.
+    """
+
+    name: str
+
+    def __new__(cls, name: str, value: str) -> Self:
+        header = super().__new__(cls, value)
+        header.name = name
+        return header
+
+    def __getnewargs__(self) -> tuple[str, str]:  # type: ignore[override]
+        # ``copy.deepcopy`` (the generator copies messages it munges) re-creates
+        # the value through ``__new__``.
+        return (self.name, str(self))
+
+    def fold(self, *, policy: Policy) -> str:
+        lines = re.split(r"\r\n|\r|\n", str(self))
+        return f"{self.name}: {policy.linesep.join(lines)}{policy.linesep}"
+
+
 class _ImapAppendCompat32Policy(Compat32):
     """Fold non-ASCII address headers structurally without refolding other headers."""
 
@@ -228,6 +259,8 @@ class _ImapAppendCompat32Policy(Compat32):
     _ADDRESS_FOLD_POLICY = SMTP_POLICY.clone(max_line_length=76)
 
     def fold_binary(self, name: str, value: str) -> bytes:
+        if isinstance(value, _VerbatimHeader):
+            return value.fold(policy=self).encode("ascii", "surrogateescape")
         # Compat32 also accepts legacy Header objects at runtime.
         if name.lower() in self._ADDRESS_HEADERS and isinstance(value, str) and not value.isascii():
             return self._ADDRESS_FOLD_POLICY.fold_binary(name, value)
@@ -307,6 +340,106 @@ def _strip_to_content_headers(part: Message) -> Message:
         if not name.lower().startswith("content-"):
             del clone[name]
     return clone
+
+
+class OriginalForwardRefusedError(ValueError):
+    """The source cannot be carried faithfully; the fixed message names why."""
+
+
+_ORIGINAL_FORWARD_UNCARRIABLE = "the source message's MIME structure cannot be carried by an original-mode forward"
+_ORIGINAL_FORWARD_ENCRYPTED = "an encrypted source message cannot be carried by an original-mode forward"
+_ORIGINAL_FORWARD_EMPTY = "the source message has no body text or attachments to forward"
+# Opaque S/MIME: the whole message content is one encoded blob, so nothing of its
+# body can be carried and re-attaching the blob would forward ciphertext only.
+_OPAQUE_SMIME_CONTENT_TYPES = frozenset({"application/pkcs7-mime", "application/x-pkcs7-mime"})
+# Encapsulated messages carried inside the body tree (RFC 2046 and RFC 6532).
+_ENCAPSULATED_MESSAGE_TYPES = frozenset({"message/rfc822", "message/global"})
+_BODY_TEXT_TYPES = frozenset({"text/plain", "text/html"})
+_CID_REFERENCE = re.compile(r"""\bcid:([^\s"'<>()]+)""", re.IGNORECASE)
+_BARE_CONTENT_ID = re.compile(r"[^\s()<>]+")
+# The freeze serialization leaves every received header line as it is. Raw 8-bit
+# header octets are still re-encoded (RFC 2047/2231 ``unknown-8bit``), exactly as
+# ``normalize_forwarded_part`` does for quoted-mode re-attached parts.
+_CARRIED_PART_FREEZE_POLICY = default.clone(refold_source="none")
+
+
+def _cid_url_key(url: str) -> str:
+    """Return the comparison key of the msg-id an RFC 2392 ``cid:`` URL names."""
+    return urllib.parse.unquote(url).strip().removeprefix("<").removesuffix(">").strip().casefold()
+
+
+def _content_id_key(content_id: str) -> str | None:
+    """Return the comparison key of a Content-ID header's msg-id, if it has one.
+
+    Surrounding folding whitespace and RFC 5322 comments are skipped with the same
+    ``_skip_mime_cfws`` rule ``multipart/related`` start matching uses, so both
+    Content-ID consumers agree on which part a reference names.
+    """
+    start = _skip_mime_cfws(content_id)
+    if start < 0 or start >= len(content_id):
+        return None
+    if content_id[start] == "<":
+        end = content_id.find(">", start)
+        if end < 0:
+            return None
+        msg_id, tail = content_id[start + 1 : end], end + 1
+    else:
+        # Some senders omit the angle brackets; RFC 2392 URLs never carry them.
+        bare = _BARE_CONTENT_ID.match(content_id, start)
+        if bare is None:
+            return None
+        msg_id, tail = bare.group(), bare.end()
+    if _skip_mime_cfws(content_id, tail) != len(content_id):
+        return None
+    return msg_id.strip().casefold() or None
+
+
+def _freeze_carried_part(part: Message, *, content_headers_only: bool) -> Message:
+    """Return a detached compat32 copy of one carried part whose headers stay as received.
+
+    Unlike ``normalize_forwarded_part`` (quoted mode, kept unchanged), the copy is
+    serialized without refolding, so a long ``boundary`` or ``Content-ID`` is never
+    regenerated, and every header value in the copy, nested parts and attached
+    messages included, is a ``_VerbatimHeader`` so the final SMTP, SMTPUTF8, and
+    IMAP APPEND serializations write it back unchanged too. Header order is kept.
+    With ``content_headers_only`` the copy's own header block keeps only its
+    ``Content-*`` fields.
+    """
+    frozen = BytesParser(policy=compat32).parsebytes(part.as_bytes(policy=_CARRIED_PART_FREEZE_POLICY))
+    if content_headers_only:
+        for name in list(frozen.keys()):
+            if not name.lower().startswith("content-"):
+                del frozen[name]
+    for entity in frozen.walk():
+        items = list(entity.raw_items())
+        for name in {name.lower() for name, _value in items}:
+            del entity[name]
+        for name, value in items:
+            entity.set_raw(name, _VerbatimHeader(name, value) if isinstance(value, str) else value)
+    return frozen
+
+
+def _label_eight_bit_containers(part: Message) -> None:
+    """Declare ``8bit`` on every carried container that holds raw 8-bit content.
+
+    RFC 2045 section 6.4 requires a composite entity to declare the widest domain
+    of its contents. Senders commonly omit the label on ``multipart/*`` and
+    ``message/rfc822`` containers; the shared SMTP transport classifier refuses
+    such a tree as mislabeled. Only container headers change: leaf payloads and
+    their own transfer encodings are never touched.
+    """
+    if not part.is_multipart():
+        return
+    children = [child for child in part.get_payload() if isinstance(child, Message)]
+    for child in children:
+        _label_eight_bit_containers(child)
+    if _normalized_content_transfer_encoding(part) != "7bit":
+        return
+    if any(_classify_mime_entity_transport(child) == "8bit" for child in children):
+        if "Content-Transfer-Encoding" in part:
+            part.replace_header("Content-Transfer-Encoding", "8bit")
+        else:
+            part["Content-Transfer-Encoding"] = "8bit"
 
 
 def _format_forwarded_text(sender: str, recipients: Sequence[str], date: str, subject: str, body: str) -> str:
@@ -1815,6 +1948,160 @@ class EmailClient:
             parts.append(decoded)
         return "".join(parts) if parts else None
 
+    def _html_content_ids(self, message: Message) -> set[str]:
+        """Return the Content-IDs that any HTML body part references by ``cid:`` URL."""
+        referenced: set[str] = set()
+        for part in message.walk():
+            if part.is_multipart() or part.get_content_type() != "text/html" or self._is_attachment_part(part):
+                continue
+            for match in _CID_REFERENCE.finditer(self._decode_text_part(part)):
+                referenced.add(_cid_url_key(match.group(1)))
+        return referenced
+
+    def _carry_original_part(  # noqa: C901 - one explicit rule per MIME shape
+        self, part: Message, referenced: set[str], lifted: list[Message]
+    ) -> Message | None:
+        """Prune one source entity in place for an original-mode forward.
+
+        Returns the entity to keep in the carried body tree, or ``None`` when it
+        contributes nothing to the body. Attachment roots are appended to
+        ``lifted`` (in source order) instead of being kept, so they can travel at
+        the top level of the new message. The rules, in order:
+
+        - ``multipart/encrypted`` and malformed composites are refused; nothing
+          partial is ever sent.
+        - ``multipart/signed`` is replaced by its signed content: the signature
+          cannot survive re-composition, so the signature part is dropped.
+        - An encapsulated message stays in place with its own header block; its
+          attachments are lifted like any other and its text stays inside it.
+        - A leaf whose Content-ID an HTML body part references by ``cid:`` stays
+          in place (normally inside its ``multipart/related``) so it renders.
+        - Every other part the shared attachment classification
+          (``_is_attachment_part``) reports as an attachment is lifted whole.
+        - Any other ``message/*`` entity (``message/delivery-status``,
+          ``message/disposition-notification``, ...) is a machine-readable report
+          block rather than body text and is omitted.
+        - Containers keep their own headers and the kept children in order and
+          disappear when nothing in them is kept.
+        - ``text/plain`` and ``text/html`` leaves are kept as received.
+        - Any other leaf (an inline image no HTML references, an unnamed
+          ``text/calendar`` alternative, ``text/rfc822-headers``) is omitted: it
+          never renders and is not an attachment.
+        """
+        content_type = part.get_content_type()
+        if content_type == "multipart/encrypted":
+            raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_ENCRYPTED)
+        if part.get_content_maintype() == "multipart" and not part.is_multipart():
+            raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_UNCARRIABLE)
+        if content_type == "multipart/signed":
+            payload = part.get_payload()
+            if not isinstance(payload, list) or not payload or not isinstance(payload[0], Message):
+                raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_UNCARRIABLE)
+            return self._carry_original_part(payload[0], referenced, lifted)
+        if content_type in _ENCAPSULATED_MESSAGE_TYPES:
+            payload = part.get_payload()
+            if not (isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], Message)):
+                raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_UNCARRIABLE)
+            inner = payload[0]
+            if inner.get_content_type() in _OPAQUE_SMIME_CONTENT_TYPES:
+                raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_ENCRYPTED)
+            carried_inner = self._carry_original_part(inner, referenced, lifted)
+            if carried_inner is None:
+                return None
+            if carried_inner is not inner:
+                # A signed inner root was unwrapped. The attached message keeps
+                # its own header block (MIME-Version included) in source order,
+                # followed by the signed content's Content-* fields. Raw values
+                # are stored as received: no regeneration, no max-count check.
+                content_items = list(carried_inner.raw_items())
+                for name in {name.lower() for name, _value in content_items}:
+                    del carried_inner[name]
+                for name, value in inner.raw_items():
+                    if not name.lower().startswith("content-"):
+                        carried_inner.set_raw(name, value)
+                for name, value in content_items:
+                    carried_inner.set_raw(name, value)
+            part.set_payload([carried_inner])
+            return part
+        content_id = part.get("Content-ID")
+        if not part.is_multipart() and content_id is not None and _content_id_key(str(content_id)) in referenced:
+            return part
+        if self._is_attachment_part(part):
+            lifted.append(part)
+            return None
+        if part.get_content_maintype() == "message":
+            return None
+        if part.is_multipart():
+            kept: list[Message | str] = []  # the stdlib multipart payload type
+            for child in part.get_payload():
+                if not isinstance(child, Message):
+                    raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_UNCARRIABLE)
+                carried = self._carry_original_part(child, referenced, lifted)
+                if carried is not None:
+                    kept.append(carried)
+            if not kept:
+                return None
+            part.set_payload(kept)
+            return part
+        if content_type in _BODY_TEXT_TYPES:
+            return part
+        return None
+
+    def _original_forward_content(self, message: Message) -> tuple[list[Message], list[Message]]:
+        """Split a parsed source into its carried body roots and lifted attachments.
+
+        The returned parts are detached compat32 copies ready to become the direct
+        children of a new ``multipart/mixed`` message: first the body roots, then
+        the attachments. When the (signature-unwrapped) source root is itself
+        ``multipart/mixed`` its kept children become body roots directly, so the
+        lifted attachments end up as their siblings instead of one level down.
+        Body roots carry only their MIME content headers; none of the source's
+        top-level header block survives. Leaf payloads keep their transfer
+        encoding and encoded bytes; only container ``8bit`` labels may be added.
+        Carried header lines are frozen as received (``_freeze_carried_part``).
+
+        The source tree is pruned in place, so callers pass a private parse.
+
+        Raises:
+            OriginalForwardRefusedError: The source is encrypted, structurally
+                uncarriable, or has neither body text nor attachments.
+        """
+        if message.get_content_type() in _OPAQUE_SMIME_CONTENT_TYPES:
+            raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_ENCRYPTED)
+        referenced = self._html_content_ids(message)
+        # The source root and every attached message's root carry a full RFC 5322
+        # header block; when one of them is itself lifted as an attachment, only
+        # its content headers may travel. Collected before pruning mutates the tree.
+        message_roots = {id(message)}
+        for part in message.walk():
+            payload = part.get_payload()
+            if part.get_content_type() in _ENCAPSULATED_MESSAGE_TYPES and isinstance(payload, list) and payload:
+                message_roots.add(id(payload[0]))
+        lifted: list[Message] = []
+        carried = self._carry_original_part(message, referenced, lifted)
+        if carried is None:
+            body_roots: list[Message] = []
+        elif carried.get_content_type() == "multipart/mixed":
+            body_roots = [child for child in carried.get_payload() if isinstance(child, Message)]
+        else:
+            body_roots = [carried]
+        has_text = any(
+            not leaf.is_multipart()
+            and leaf.get_content_type() in _BODY_TEXT_TYPES
+            and bool(self._decode_text_part(leaf).strip())
+            for root in body_roots
+            for leaf in root.walk()
+        )
+        if not has_text and not lifted:
+            raise OriginalForwardRefusedError(_ORIGINAL_FORWARD_EMPTY)
+        body_parts = [_freeze_carried_part(root, content_headers_only=True) for root in body_roots]
+        # A message root that IS the attachment is stripped to its content
+        # headers, exactly as the quoted forward re-attaches a root attachment.
+        attachments = [_freeze_carried_part(part, content_headers_only=id(part) in message_roots) for part in lifted]
+        for part in (*body_parts, *attachments):
+            _label_eight_bit_containers(part)
+        return body_parts, attachments
+
     def _parse_email_data(  # noqa: C901
         self,
         raw_email: bytes,
@@ -3237,6 +3524,111 @@ class EmailClient:
                 source exceeds the raw message size limit, or it cannot be parsed.
             RuntimeError: An IMAP command returned a non-OK status.
         """
+        raw_email = await self._read_forward_source_bytes(email_id, mailbox, allowed_senders)
+        try:
+            email_message = BytesParser(policy=default).parsebytes(raw_email)
+            # The read-path 20k display window must not decide what a forward
+            # carries: parse past the compose byte limit so the application
+            # layer's body validation stays authoritative for oversize.
+            email_data = self._parse_email_data(
+                raw_email,
+                email_id,
+                max_body_length=FORWARD_SOURCE_BODY_WINDOW,
+                parsed=email_message,
+            )
+        except Exception as error:
+            # The public message stays fixed-shape: parser exception text can
+            # embed fragments of the offending header or payload.
+            logger.error(f"Could not parse email {email_id} for forwarding: {error}")
+            msg = f"Could not parse email {email_id} for forwarding"
+            raise ValueError(msg) from error
+
+        # Collect attachment roots without descending into them, so a nested
+        # subtree (a multipart/related gallery, a message/rfc822 capsule) is
+        # carried across whole instead of being flattened into its leaves.
+        parts: list[Message] = []
+        if include_attachments:
+            # A root that is itself the attachment is stripped to its content
+            # headers so the source's envelope block never rides along.
+            parts = [
+                _strip_to_content_headers(part) if part is email_message else normalize_forwarded_part(part)
+                for part, is_attachment in self._iter_content_parts(email_message)
+                if is_attachment
+            ]
+
+        recipients = email_data["to"]
+        # No fabricated provenance: a source without a Date header yields an
+        # empty date and the quoting block omits the line entirely.
+        date = _first_thread_header(email_message, "Date") or ""
+        return {
+            # The policy=default Subject is a structured header object (a str
+            # subclass); coerce so both derived-subject branches downstream
+            # carry a plain str with uniform folding behavior.
+            "subject": str(email_data["subject"]),
+            "from": email_data["from"],
+            "recipients": recipients,
+            "date": date,
+            "body": _format_forwarded_text(
+                email_data["from"], recipients, date, email_data["subject"], email_data["body"]
+            ),
+            "parts": parts,
+        }
+
+    async def fetch_original_forward_source(
+        self,
+        email_id: str,
+        mailbox: str = "INBOX",
+        allowed_senders: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Read one source message and split it for an original-mode forward.
+
+        The read shares ``fetch_forward_source``'s single-session, allowlisted,
+        fail-closed IMAP path. Instead of a quoted text block it returns the
+        source's own body tree and its attachments, see
+        ``_original_forward_content``.
+
+        Returns:
+            ``subject`` and ``from`` from the source headers, ``body_parts`` holding
+            the carried body roots, and ``parts`` holding the lifted attachments.
+
+        Raises:
+            ValueError: The UID is malformed, the message is missing or blocked, the
+                source exceeds the raw message size limit, cannot be parsed, is
+                encrypted or structurally uncarriable, or has nothing to forward.
+            RuntimeError: An IMAP command returned a non-OK status.
+        """
+        raw_email = await self._read_forward_source_bytes(email_id, mailbox, allowed_senders)
+        try:
+            email_message = BytesParser(policy=default).parsebytes(raw_email)
+            email_data = self._parse_email_data(raw_email, email_id, parsed=email_message)
+            body_parts, parts = self._original_forward_content(email_message)
+        except OriginalForwardRefusedError:
+            raise
+        except Exception as error:
+            # The public message stays fixed-shape: parser exception text can
+            # embed fragments of the offending header or payload.
+            logger.error(f"Could not parse email {email_id} for forwarding: {error}")
+            msg = f"Could not parse email {email_id} for forwarding"
+            raise ValueError(msg) from error
+        return {
+            "subject": str(email_data["subject"]),
+            "from": email_data["from"],
+            "body_parts": body_parts,
+            "parts": parts,
+        }
+
+    async def _read_forward_source_bytes(
+        self,
+        email_id: str,
+        mailbox: str,
+        allowed_senders: list[str] | None,
+    ) -> bytes:
+        """Read one forward source in a single IMAP session and return its raw bytes.
+
+        The sender allowlist is checked against the same SELECTed mailbox view the
+        body is then fetched from. Every unreadable outcome raises; see
+        ``fetch_forward_source``.
+        """
         validate_imap_uid(email_id)
         imap = await self._connect_imap()
         try:
@@ -3262,55 +3654,7 @@ class EmailClient:
                 raise ValueError(msg)
             if len(raw_email) > MAX_RAW_EMAIL_BYTES:
                 raise ValueError("Email exceeds the raw message size limit")
-
-            try:
-                email_message = BytesParser(policy=default).parsebytes(raw_email)
-                # The read-path 20k display window must not decide what a forward
-                # carries: parse past the compose byte limit so the application
-                # layer's body validation stays authoritative for oversize.
-                email_data = self._parse_email_data(
-                    raw_email,
-                    email_id,
-                    max_body_length=FORWARD_SOURCE_BODY_WINDOW,
-                    parsed=email_message,
-                )
-            except Exception as error:
-                # The public message stays fixed-shape: parser exception text can
-                # embed fragments of the offending header or payload.
-                logger.error(f"Could not parse email {email_id} for forwarding: {error}")
-                msg = f"Could not parse email {email_id} for forwarding"
-                raise ValueError(msg) from error
-
-            # Collect attachment roots without descending into them, so a nested
-            # subtree (a multipart/related gallery, a message/rfc822 capsule) is
-            # carried across whole instead of being flattened into its leaves.
-            parts: list[Message] = []
-            if include_attachments:
-                # A root that is itself the attachment is stripped to its content
-                # headers so the source's envelope block never rides along.
-                parts = [
-                    _strip_to_content_headers(part) if part is email_message else normalize_forwarded_part(part)
-                    for part, is_attachment in self._iter_content_parts(email_message)
-                    if is_attachment
-                ]
-
-            recipients = email_data["to"]
-            # No fabricated provenance: a source without a Date header yields an
-            # empty date and the quoting block omits the line entirely.
-            date = _first_thread_header(email_message, "Date") or ""
-            return {
-                # The policy=default Subject is a structured header object (a str
-                # subclass); coerce so both derived-subject branches downstream
-                # carry a plain str with uniform folding behavior.
-                "subject": str(email_data["subject"]),
-                "from": email_data["from"],
-                "recipients": recipients,
-                "date": date,
-                "body": _format_forwarded_text(
-                    email_data["from"], recipients, date, email_data["subject"], email_data["body"]
-                ),
-                "parts": parts,
-            }
+            return raw_email
         finally:
             try:
                 await imap.logout()
@@ -3438,13 +3782,80 @@ class EmailClient:
         source parts) into the same multipart container as file attachments. It is
         keyword-only so existing positional call sites keep their meaning.
         """
-        envelope_sender = self.envelope_sender if sender_override is None else sender_override[1]
-
         if attachments or extra_parts:
             msg = self._create_message_with_attachments(body, html, attachments, extra_parts)
         else:
             content_type = "html" if html else "plain"
             msg = MIMEText(body, content_type, "utf-8")
+        self._apply_compose_headers(
+            msg,
+            recipients,
+            subject,
+            cc,
+            bcc,
+            in_reply_to,
+            references,
+            include_bcc_header,
+            reply_to,
+            sender_override,
+        )
+        return msg
+
+    def compose_original_forward(
+        self,
+        recipients: list[str],
+        subject: str,
+        carried_parts: list[Message],
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        *,
+        sender_override: tuple[str, str] | None = None,
+    ) -> MIMEMultipart:
+        """Compose an original-mode forward around already-carried source parts.
+
+        The new ``multipart/mixed`` container holds exactly ``carried_parts`` (the
+        source's body roots followed by its lifted attachments) and nothing
+        composed here: no text part, note, or quoting block. Only the outer header
+        block is new, set by the same path as every other composed message. Bcc
+        never appears here; the sent-copy step adds it, as for every other send.
+        """
+        if not carried_parts:
+            raise ValueError("an original-mode forward needs at least one carried part")
+        msg = MIMEMultipart()
+        for part in carried_parts:
+            msg.attach(part)
+        if any(_classify_mime_entity_transport(part) == "8bit" for part in carried_parts):
+            # Same RFC 2045 section 6.4 label as a quoted forward's container.
+            msg["Content-Transfer-Encoding"] = "8bit"
+        self._apply_compose_headers(
+            msg,
+            recipients,
+            subject,
+            cc,
+            bcc,
+            None,
+            None,
+            False,
+            None,
+            sender_override,
+        )
+        return msg
+
+    def _apply_compose_headers(
+        self,
+        msg: Message,
+        recipients: list[str],
+        subject: str,
+        cc: list[str] | None,
+        bcc: list[str] | None,
+        in_reply_to: str | None,
+        references: str | None,
+        include_bcc_header: bool,
+        reply_to: str | None,
+        sender_override: tuple[str, str] | None,
+    ) -> None:
+        """Set the outer header block shared by every composed message."""
+        envelope_sender = self.envelope_sender if sender_override is None else sender_override[1]
 
         # Handle subject with special characters
         if any(ord(c) > 127 for c in subject):
@@ -3493,9 +3904,7 @@ class EmailClient:
         if _message_requires_smtputf8(msg):
             msg.policy = SMTPUTF8_POLICY
 
-        return msg
-
-    async def send_email_with_outcome(  # noqa: C901 - explicit SMTP phase evidence
+    async def send_email_with_outcome(
         self,
         recipients: list[str],
         subject: str,
@@ -3527,6 +3936,33 @@ class EmailClient:
             extra_parts=extra_parts,
             sender_override=sender_override,
         )
+        return await self._deliver_with_outcome(msg, recipients, cc, bcc, sender_override)
+
+    async def send_original_forward_with_outcome(
+        self,
+        recipients: list[str],
+        subject: str,
+        carried_parts: list[Message],
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        *,
+        sender_override: tuple[str, str] | None = None,
+    ) -> DeliveryMutationOutcome:
+        """Deliver an original-mode forward through the shared SMTP transaction."""
+        msg = self.compose_original_forward(
+            recipients, subject, carried_parts, cc, bcc, sender_override=sender_override
+        )
+        return await self._deliver_with_outcome(msg, recipients, cc, bcc, sender_override)
+
+    async def _deliver_with_outcome(  # noqa: C901 - explicit SMTP phase evidence
+        self,
+        msg: MIMEText | MIMEMultipart,
+        recipients: list[str],
+        cc: list[str] | None,
+        bcc: list[str] | None,
+        sender_override: tuple[str, str] | None,
+    ) -> DeliveryMutationOutcome:
+        """Run one SMTP transaction for a composed message and keep phase evidence."""
         all_recipients = [*recipients, *(cc or []), *(bcc or [])]
         envelope_recipients = [email.utils.parseaddr(recipient)[1] for recipient in all_recipients]
         # RFC 5321 reverse-path is an addr-spec, not an RFC 5322 name-addr.
