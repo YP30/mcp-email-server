@@ -4,8 +4,10 @@ from email import encoders
 from email.message import Message
 from email.mime.base import MIMEBase
 from email.mime.text import MIMEText
+from email.parser import BytesParser
 from email.policy import SMTP as SMTP_POLICY
 from email.policy import SMTPUTF8 as SMTPUTF8_POLICY
+from email.policy import default
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -24,7 +26,8 @@ from mcp_email_server.application.mutations import (
     SetEmailFlagsCommand,
     SetEmailTagsCommand,
 )
-from mcp_email_server.config import EmailSettings
+from mcp_email_server.config import EmailServer, EmailSettings
+from mcp_email_server.emails.classic import EmailClient
 
 
 def _set_flags_provider(error: BaseException) -> ClassicMutationProvider:
@@ -470,3 +473,98 @@ async def test_mutation_adapter_sanitizes_unexpected_forward_delivery_failure() 
         )
 
     assert provider_detail not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_mutation_adapter_reads_original_mode_source_with_body_tree_size_evidence() -> None:
+    body = MIMEText("<p>report</p>", "html", "utf-8")
+    part = _forward_part()
+    handler = MagicMock()
+    handler.incoming_client.fetch_original_forward_source = AsyncMock(
+        return_value={"subject": "Report", "from": "author@example.test", "body_parts": [body], "parts": [part]}
+    )
+    account = replace(_account(), allowed_senders=("*@example.test",))
+
+    source = await ClassicMutationProvider(handler).fetch_forward_source(
+        _forward_command(mode="original", body=""), account
+    )
+
+    handler.incoming_client.fetch_original_forward_source.assert_awaited_once_with("42", "Archive", ["*@example.test"])
+    handler.incoming_client.fetch_forward_source.assert_not_called()
+    assert (source.subject, source.sender, source.body_text) == ("Report", "author@example.test", "")
+    # Each carried part is a direct child of the new multipart/mixed, so its size
+    # evidence also covers the delimiter line before it (boundary <= 70 chars).
+    framing = len(b"\r\n--") + 70 + len(b"\r\n")
+    assert [(item.byte_size, item.raw_part) for item in source.body_parts] == [
+        (_forward_wire_size(body) + framing, body)
+    ]
+    assert [(item.byte_size, item.raw_part) for item in source.parts] == [(_forward_wire_size(part) + framing, part)]
+
+
+@pytest.mark.asyncio
+async def test_original_mode_size_evidence_covers_the_composed_body_of_many_tiny_roots() -> None:
+    # A mixed source with a short boundary and many one-byte children becomes many
+    # top-level body roots; the delimiter line before each is part of the evidence.
+    client = EmailClient(
+        EmailServer(user_name="user", password="secret", host="mail.example.test", port=465, use_ssl=True),
+        sender="Forwarder <forwarder@example.test>",
+    )
+    raw = (
+        b"From: author@example.test\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n" + b"--b\r\n\r\nx\r\n" * 200 + b"--b--\r\n"
+    )
+    body_parts, parts = client._original_forward_content(BytesParser(policy=default).parsebytes(raw))
+    handler = MagicMock()
+    handler.incoming_client.fetch_original_forward_source = AsyncMock(
+        return_value={"subject": "s", "from": "author@example.test", "body_parts": body_parts, "parts": parts}
+    )
+
+    source = await ClassicMutationProvider(handler).fetch_forward_source(
+        _forward_command(mode="original", body=""), replace(_account(), allowed_senders=("*@example.test",))
+    )
+
+    declared = sum(item.byte_size for item in (*source.body_parts, *source.parts))
+    composed = client.compose_original_forward(["recipient@example.test"], "Fwd: s", [*body_parts, *parts])
+    for policy in (SMTP_POLICY, SMTPUTF8_POLICY):
+        wire = composed.as_bytes(policy=policy)
+        body = wire[wire.index(b"\r\n\r\n") + 4 :]
+        assert len(source.body_parts) == 200
+        assert declared >= len(body)
+
+
+@pytest.mark.asyncio
+async def test_mutation_adapter_submits_original_mode_body_then_attachments_without_composing_text() -> None:
+    body = MIMEText("<p>report</p>", "html", "utf-8")
+    part = _forward_part()
+    source = ForwardSource(
+        "Report",
+        "author@example.test",
+        "",
+        (ForwardSourcePart(_forward_wire_size(part), part),),
+        body_parts=(ForwardSourcePart(_forward_wire_size(body), body),),
+    )
+    outcome = MagicMock()
+    handler = MagicMock()
+    handler.outgoing_client.send_original_forward_with_outcome = AsyncMock(return_value=outcome)
+    command = _forward_command(mode="original", body="", subject="Fwd: Report", bcc=("hidden@example.test",))
+
+    assert await ClassicMutationProvider(handler).forward(command, source, _account()) is outcome
+    handler.outgoing_client.send_original_forward_with_outcome.assert_awaited_once_with(
+        ["recipient@example.test"],
+        "Fwd: Report",
+        [body, part],
+        None,
+        ["hidden@example.test"],
+        sender_override=("Primary", "primary@example.test"),
+    )
+    handler.outgoing_client.send_email_with_outcome.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mutation_adapter_rejects_invalid_original_body_evidence() -> None:
+    handler = MagicMock()
+    source = ForwardSource("Report", "author@example.test", "", (), body_parts=(ForwardSourcePart(1, object()),))
+
+    with pytest.raises(MutationProviderError, match="forwarded part evidence is invalid"):
+        await ClassicMutationProvider(handler).forward(_forward_command(mode="original", body=""), source, _account())
+    handler.outgoing_client.send_original_forward_with_outcome.assert_not_called()

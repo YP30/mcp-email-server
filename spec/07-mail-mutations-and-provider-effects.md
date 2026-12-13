@@ -420,6 +420,112 @@ outcomes are represented independently under the rules above; an ambiguous SMTP
 outcome is `unknown`, sets `reconciliation_needed`, and is never automatically
 replayed.
 
+### Original-Mode Forward
+
+A forward selects one of two composition modes; `quoted`, the default, is the
+composition described above and remains unchanged. `original` carries the source
+message as received for recipients that render the received mail itself, such
+as a document-intake or scanning address. Mode selection changes only what the
+source read retains and how the SMTP message is composed. The three effects,
+their ordering, every authority, send-capability, recipient-policy, and
+sender-policy check before each effect, sent-copy rules, delivery outcome
+reporting, Message-ID reporting, and SMTP transport classification are those of
+the forward workflow above.
+
+An original-mode forward adds nothing to the content. Command validation MUST
+reject a non-empty note, `html`, caller attachments, and
+`include_attachments=false` before any provider access, because each would
+change what the recipient renders or carry the source only partially.
+
+The composed message is a new top-level `multipart/mixed` whose header block is
+produced by the ordinary compose path: From, To, Cc (Bcc only on the sent copy),
+the derived `Fwd:` subject, Date, Message-ID, MIME headers, and the server's
+usual user-agent identification. No header of the source's top-level block
+(trace, authentication, envelope, `X-*`) is copied. Carried body roots keep only
+their `Content-*` headers. Its children are the carried body roots followed by
+the lifted attachments; when the signature-unwrapped source root is itself
+`multipart/mixed`, its kept children are body roots directly so attachments
+become their siblings rather than a nested level.
+
+The source tree is classified as follows, in rule order:
+
+1. `multipart/encrypted` anywhere in the carried tree, and an opaque S/MIME
+   (`application/pkcs7-mime`) source or attached message, are refused. A
+   composite without a usable boundary or children is refused. The provider
+   never sends a partial carry.
+2. `multipart/signed` is replaced by its first (signed) child. The signature part
+   is dropped because re-composition invalidates it.
+3. An encapsulated message (`message/rfc822`, `message/global`) stays in place
+   with its own header block. Its contents are classified by these same rules,
+   so its attachments are lifted to the new top level and its text stays inside
+   it; when nothing of it remains it is omitted. When its root is
+   `multipart/signed`, the carried message keeps its non-`Content-*` header
+   fields (`MIME-Version` included, duplicates kept) as received and in source
+   order, followed by the signed child's `Content-*` fields.
+4. A leaf whose Content-ID is referenced by a `cid:` URL in any HTML body part
+   stays in place, normally inside its `multipart/related`, even when it carries
+   a filename. The Content-ID's msg-id is compared after skipping surrounding
+   CFWS (folding whitespace and comments), with the same helper the read path
+   uses to match a `multipart/related` `start` parameter.
+5. Every other part the shared attachment-root classification (spec 06: an
+   attachment disposition or a filename) reports as an attachment is lifted
+   whole, keeping its original encoded payload, transfer encoding, content type
+   and parameters, and filename header.
+6. Any other `message/*` entity (`message/delivery-status`,
+   `message/disposition-notification`, and similar report blocks) is
+   machine-readable report data, not body text, and is omitted.
+7. Containers keep their own headers and their kept children in order and are
+   omitted when no child is kept.
+8. `text/plain` and `text/html` leaves are kept.
+9. Any other leaf is omitted: an inline image no HTML references never renders,
+   `text/rfc822-headers` is report data, and unnamed non-text leaves are not
+   carried by quoted mode either.
+
+Rule 3 is the single deliberate departure from the shared classification, which
+treats every encapsulated message as an opaque attachment root. A document
+intake reads only top-level attachments and does not open an attached message,
+so its attachments are lifted while its text stays in the carried body.
+
+Carried leaves keep their encoded payload bytes, charset, and transfer
+encoding; the provider never decodes and re-encodes them. All serializations use
+CRLF: line breaks inside a carried part, including a bare CR or LF in a `7bit` or
+`8bit` leaf, are written as CRLF, the only line ending SMTP `DATA` and IMAP
+`APPEND` carry; no other payload octet changes. No serialization (SMTP, SMTPUTF8,
+or sent-copy IMAP APPEND) applies mbox `From ` mangling. A carried container
+whose contents are raw 8-bit and whose own transfer-encoding is absent or `7bit`
+is labeled `8bit` as RFC 2045 section 6.4 requires; only container headers
+change.
+
+Carried header fields (body-root and attachment `Content-*` fields, nested
+parts, and attached messages' header blocks) are written on every wire as
+received, folding and order included; they are never refolded or regenerated, so
+a boundary of up to 70 characters is never split into RFC 2231 continuations and
+a long Content-ID or Content-Location never becomes RFC 2047 encoded-words. The
+one exception: header text stored as raw 8-bit octets, which RFC 6532 permits
+only in a `message/global` header block and which non-conformant senders also
+emit, is re-encoded as RFC 2047/2231 `unknown-8bit`, exactly as quoted mode
+normalizes re-attached parts. Composed outer headers keep the ordinary compose
+folding.
+
+Because nothing is re-composed, the shared SMTP transport classification applies
+to the carried bytes as received: a body leaf with raw 8-bit octets under a
+missing or `7bit` label fails as `smtp-mime-transport-invalid`, and a line over
+998 octets as `smtp-binarymime-unsupported`, where quoted mode would have
+re-encoded the decoded text. The provider never rewrites such a part; quoted mode
+is the documented fallback.
+
+A source with neither non-blank body text nor an attachment is refused, never
+sent empty. The provider returns the carried body roots and lifted attachments
+as opaque size evidence; each part's evidence is its conservative SMTP/SMTPUTF8
+serialized size plus the new top-level delimiter line written before it (CRLF,
+`--`, a 70-character maximum boundary, CRLF), so the per-part framing is
+counted in the aggregate however many body roots a source has. The application bounds them
+together by the per-part and aggregate attachment byte limits, while the
+attachment-count limit counts lifted attachments only. The plain-text compose body limit does not apply to the
+carried tree, which may contain inline images. Oversize is rejected, never
+truncated. MIME construction stays in the provider adapter; the application
+layer only bounds declared sizes and refuses empty evidence.
+
 ## Authority Changes Between Effects
 
 Before sent-copy, destination creation, or another independent effect, the
@@ -544,3 +650,24 @@ enter public errors.
     revocation between existence check and CREATE, and that no other workflow
     issues CREATE. The explicitly opted-in protocol executor is a separate native
     primitive surface, not a focused workflow.
+16. Original-mode forward tests prove rejection of a note, `html`, caller
+    attachments, and `include_attachments=false` before provider access;
+    identical authority, recipient, sender, and send-permission rechecks and
+    timeout behavior as quoted mode; byte-identical encoded payloads for
+    plain-text, HTML, quoted-printable windows-1252, and 8-bit leaves on the SMTP,
+    SMTPUTF8, and sent-copy wires with CRLF and no `>From ` mangling; retained
+    `multipart/alternative`/`multipart/related` structure with referenced `cid:`
+    images kept and unreferenced inline images omitted; attachments (including an
+    attached message's) lifted to the top level with RFC 2047/2231 filenames
+    intact and mixed-root children as their siblings; signature removal;
+    refusal of encrypted (including an attached opaque S/MIME message),
+    structurally uncarriable, and empty sources; carried content headers
+    (a 70-character boundary, a long Content-ID and Content-Location, folded
+    filename parameters) byte-identical on every wire; CFWS-tolerant `cid:`
+    matching; a signed attached message's header block kept as received with
+    `MIME-Version`; report blocks omitted; bare line endings written as CRLF; raw
+    8-bit header text re-encoded as in quoted mode; mislabeled or over-long body
+    leaves failing with the shared transport diagnostics; size evidence covering
+    the top-level framing of many body roots; the carried body bounded with
+    attachments and rejected rather than truncated when oversize; and absence of
+    every source top-level header.

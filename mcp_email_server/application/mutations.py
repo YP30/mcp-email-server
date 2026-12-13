@@ -29,6 +29,7 @@ MailboxCreationStatus = Literal["created", "already_exists", "unknown"]
 MutationProviderPurpose = Literal["incoming", "outgoing", "sent-copy"]
 SentCopyStatus = Literal["skipped", "succeeded", "failed", "unknown"]
 FlagOperation = Literal["add", "remove"]
+ForwardMode = Literal["quoted", "original"]
 MutableEmailFlag = Literal[r"\Seen", r"\Flagged", r"\Answered", r"\Draft"]
 MUTABLE_EMAIL_FLAGS: frozenset[str] = frozenset({r"\Seen", r"\Flagged", r"\Answered", r"\Draft"})
 _MESSAGE_ID_ATEXT = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-/=?^_`{|}~")
@@ -428,12 +429,18 @@ class ForwardSource:
     header plus the original text); the application only prefixes the caller's
     note and never formats the block itself. ``sender`` is retained solely as
     policy evidence so a fresh allowlist can be enforced before SMTP delivery.
+
+    In ``original`` mode ``body_text`` is empty and ``body_parts`` holds the
+    source's own body tree, carried verbatim ahead of the lifted attachments in
+    ``parts``. Both are opaque, size-bounded provider evidence. ``body_parts``
+    is always empty in ``quoted`` mode.
     """
 
     subject: str
     sender: str
     body_text: str
     parts: tuple[ForwardSourcePart, ...]
+    body_parts: tuple[ForwardSourcePart, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -441,6 +448,7 @@ class ForwardCommand(ComposeCommand):
     source_email_id: str = ""
     source_mailbox: str = "INBOX"
     include_attachments: bool = True
+    mode: ForwardMode = "quoted"
 
     def validate(self) -> None:
         super().validate()
@@ -452,6 +460,24 @@ class ForwardCommand(ComposeCommand):
         # sharing the attachment budget with forwarded parts (attachments).
         if self.subject:
             raise ValueError("forward subject is derived from the source message and must be empty")
+        if self.mode not in ("quoted", "original"):
+            raise ValueError("forward mode must be 'quoted' or 'original'")
+        if self.mode == "original":
+            # An original-mode forward carries the source as received and adds
+            # nothing: a note, a different body format, extra files, or a
+            # partial carry would each change what the recipient renders.
+            if self.body:
+                raise ValueError("an original-mode forward adds no note; body must be empty")
+            if self.html:
+                raise ValueError("an original-mode forward carries the source body as received; html is not supported")
+            if self.attachments:
+                raise ValueError(
+                    "an original-mode forward does not accept caller attachments; the source's attachments are carried"
+                )
+            if not self.include_attachments:
+                raise ValueError(
+                    "an original-mode forward always carries the source's attachments; include_attachments must be true"
+                )
         if self.html:
             raise ValueError("forwarded content is composed as plain text; html is not supported")
         if self.attachments:
@@ -682,22 +708,41 @@ def _forwarded_body(note: str, block: str) -> str:
     return f"{note}\n\n{block}" if note else block
 
 
-def _validate_forward_source(source: ForwardSource) -> None:
+def _validate_forward_source_shape(source: ForwardSource, mode: ForwardMode) -> None:
+    """Bound the part count and refuse evidence that does not fit the selected mode."""
+
+    if len(source.parts) > APPLICATION_LIMITS.attachments:
+        hint = (
+            "an original-mode forward cannot omit them; use mode='quoted' with include_attachments=false "
+            "to forward the text without them"
+            if mode == "original"
+            else "retry with include_attachments=false to forward the text without them"
+        )
+        raise ValueError(f"forwarded message must contain at most {APPLICATION_LIMITS.attachments} parts; {hint}")
+    if mode == "quoted" and source.body_parts:
+        raise MutationProviderError("provider_failure: forwarded body evidence is invalid")
+    if mode == "original" and not source.body_parts and not source.parts:
+        raise ValueError("the source message has no body text or attachments to forward")
+
+
+def _validate_forward_source(source: ForwardSource, mode: ForwardMode = "quoted") -> None:
     """Bound in-memory forwarded parts before any delivery.
 
     ``_preflight_attachment_sizes`` bounds caller-supplied filesystem paths; forwarded
     parts never touch the filesystem, so their declared sizes are bounded here
     against the same limits. The derived subject and body are validated once,
     by ``ComposeCommand.validate`` on the derived command — not duplicated here.
+
+    In ``original`` mode the carried body tree is bounded with the attachments by
+    the same per-part and aggregate byte limits (it may hold inline images, so the
+    plain-text ``body_bytes`` limit does not describe it); the part-count limit
+    continues to count attachments only. A carry with nothing in it is refused so
+    an empty forward is never submitted.
     """
 
-    if len(source.parts) > APPLICATION_LIMITS.attachments:
-        raise ValueError(
-            f"forwarded message must contain at most {APPLICATION_LIMITS.attachments} parts; "
-            "retry with include_attachments=false to forward the text without them"
-        )
+    _validate_forward_source_shape(source, mode)
     total_size = 0
-    for part in source.parts:
+    for part in (*source.body_parts, *source.parts):
         if not isinstance(part.byte_size, int) or isinstance(part.byte_size, bool) or part.byte_size < 0:
             raise ValueError("forwarded part size must be a non-negative integer")
         if part.byte_size > APPLICATION_LIMITS.attachment_bytes:
@@ -1379,7 +1424,7 @@ class ForwardService(_MutationWorkflow):
             # Retrieval is a read, not an effect: a forward must never be
             # submitted without the content and parts it was meant to carry.
             raise MutationProviderError("forward source retrieval timed out") from None
-        _validate_forward_source(source)
+        _validate_forward_source(source, command.mode)
         # The provider blocks disallowed sources before reading their body. Keep
         # the application boundary fail-closed as well if a provider returns
         # evidence that does not satisfy the snapshot used for that read.
@@ -1387,7 +1432,9 @@ class ForwardService(_MutationWorkflow):
         forwarded = replace(
             command,
             subject=_forwarded_subject(source.subject),
-            body=_forwarded_body(command.body, source.body_text),
+            # An original-mode forward carries the source body tree itself and
+            # composes no text of its own.
+            body="" if command.mode == "original" else _forwarded_body(command.body, source.body_text),
         )
         # The derived command carries the derived subject, so it revalidates
         # through the shared compose contract; ForwardCommand.validate's input

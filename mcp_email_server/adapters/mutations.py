@@ -68,6 +68,20 @@ def _forward_part_wire_size(part: Message) -> int:
     return max(smtp_size, len(part.as_bytes(policy=SMTPUTF8_POLICY)))
 
 
+# The delimiter line the new top-level multipart/mixed writes before each carried
+# part of an original-mode forward: CRLF, "--", a boundary of at most 70
+# characters (RFC 2046 section 5.1.1), and CRLF. A source can hold any number of
+# tiny body roots, so this framing is part of each root's size evidence.
+_ORIGINAL_FORWARD_PART_FRAMING_BYTES = len(b"\r\n--") + 70 + len(b"\r\n")
+
+
+def _forward_source_part(part: Message, *, framing_bytes: int = 0) -> ForwardSourcePart:
+    # The outgoing transaction selects SMTP or SMTPUTF8 only after the full
+    # message and envelope are known. Bound the conservative wire-compatible
+    # size across both policies.
+    return ForwardSourcePart(byte_size=_forward_part_wire_size(part) + framing_bytes, raw_part=part)
+
+
 @dataclass(frozen=True)
 class _ResolvedMutationAccount:
     account: EmailSettings
@@ -258,15 +272,28 @@ class ClassicMutationProvider:
         *,
         reply_to: str | None,
         extra_parts: list[Message] | None = None,
+        carried_parts: list[Message] | None = None,
     ) -> DeliveryMutationOutcome:
         """One SMTP submission shape shared by send and forward.
 
         A change to the delivery call lands here once, so forwards can never
-        silently diverge from sends.
+        silently diverge from sends. ``carried_parts`` selects the original-mode
+        composition, which shares the same SMTP transaction.
         """
         client = self._handler.outgoing_client
         if client is None:
             raise MutationProviderError("capability_unavailable: SMTP is not configured for this account")
+        if carried_parts is not None:
+            return await _bounded_mutation_call(
+                client.send_original_forward_with_outcome(
+                    list(command.recipients),
+                    command.subject,
+                    carried_parts,
+                    list(command.cc) or None,
+                    list(command.bcc) or None,
+                    sender_override=account.sender(command.from_address),
+                )
+            )
         return await _bounded_mutation_call(
             client.send_email_with_outcome(
                 list(command.recipients),
@@ -292,11 +319,37 @@ class ClassicMutationProvider:
         self._guard(account, "send", command)
         return await self._submit(command, account, reply_to=command.reply_to)
 
+    async def _read_original_forward_source(
+        self,
+        command: ForwardCommand,
+        account: MutationAccountSnapshot,
+    ) -> ForwardSource:
+        source = await self._handler.incoming_client.fetch_original_forward_source(
+            command.source_email_id,
+            command.source_mailbox,
+            list(account.allowed_senders),
+        )
+        return ForwardSource(
+            subject=source["subject"],
+            sender=source["from"],
+            body_text="",
+            parts=tuple(
+                _forward_source_part(part, framing_bytes=_ORIGINAL_FORWARD_PART_FRAMING_BYTES)
+                for part in source["parts"]
+            ),
+            body_parts=tuple(
+                _forward_source_part(part, framing_bytes=_ORIGINAL_FORWARD_PART_FRAMING_BYTES)
+                for part in source["body_parts"]
+            ),
+        )
+
     async def _read_forward_source(
         self,
         command: ForwardCommand,
         account: MutationAccountSnapshot,
     ) -> ForwardSource:
+        if command.mode == "original":
+            return await self._read_original_forward_source(command, account)
         source = await self._handler.incoming_client.fetch_forward_source(
             command.source_email_id,
             command.source_mailbox,
@@ -307,16 +360,7 @@ class ClassicMutationProvider:
             subject=source["subject"],
             sender=source["from"],
             body_text=source["body"],
-            parts=tuple(
-                ForwardSourcePart(
-                    # The outgoing transaction selects SMTP or SMTPUTF8 only
-                    # after the full message and envelope are known. Bound the
-                    # conservative wire-compatible size across both policies.
-                    byte_size=_forward_part_wire_size(part),
-                    raw_part=part,
-                )
-                for part in source["parts"]
-            ),
+            parts=tuple(_forward_source_part(part) for part in source["parts"]),
         )
 
     async def fetch_forward_source(
@@ -336,11 +380,15 @@ class ClassicMutationProvider:
     ) -> DeliveryMutationOutcome:
         self._guard(account, "send", command)
         extra_parts: list[Message] = []
-        for part in source.parts:
+        for part in (*source.body_parts, *source.parts):
             raw_part = part.raw_part
             if not isinstance(raw_part, Message):
                 raise MutationProviderError("provider_failure: forwarded part evidence is invalid")
             extra_parts.append(raw_part)
+        if command.mode == "original":
+            # The source's body roots followed by its lifted attachments become
+            # the whole message body; nothing is composed around them.
+            return await self._submit(command, account, reply_to=None, carried_parts=extra_parts)
         # The application layer already derived the subject and prefixed the
         # caller's note above the composed block: submit both verbatim.
         return await self._submit(command, account, reply_to=None, extra_parts=extra_parts)
